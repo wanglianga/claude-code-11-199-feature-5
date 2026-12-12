@@ -13,6 +13,27 @@
 
 签认记录沿用基线 localStorage 键 **`verified-panels`**，在基线 `{ key, device }` 之上扩展位置、装向、差异计数与时间戳；同一目标位置 upsert，重开页面仍可查到两条签认。
 
+## 本次修订：成品下载装向与独立模拟屏读回（`.ep`）
+
+基线第 5 个界面的成品下载 `packagePanel(pixels, edition, position, inverted)` 接收装向参数却**完全忽略它**，
+永远按校样原方向写色槽；倒装模拟屏逐行刷槽后整块牌旋转 180° 显示错误。本次修订新增
+`src/proof/finishedFile.ts` 并在页面接入「成品下载与独立模拟屏读回」卡片：
+
+- **按点击下载时选中的版次、位置与装向交付全部 192×96 原生像素**：`packageFinishedPanel`
+  在写入前对倒装成品先做整体 180° 旋转（复用 `orientation.ts` 的 `rotate180Slots`，行列均反向），
+  文件像素一律是「模拟屏最终显示方向」的逐行数据；正装文件保持原生坐标。
+- **五字节头身份**：`45 50` + 编码（0/1/2）+ 版次（0=A、1=B）+ 展牌（0=东厅、1=弧廊、2=北门）。
+  三种编码全部支持：0 逐像素一字节；1 每字节四个两位色号、低位先写（默认，固定 4608 像素字节）；
+  2 连续段「长度 1–255、色号」。
+- **独立模拟屏读回**：`readFinishedPanel` 校验头与长度、按编码还原最终显示方向色槽并直接绘制到
+  `#finished-view`；再以头部身份对应的权威 `.raw` 切片独立复核，逐份给出身份、原生画面、方向、
+  6 KiB 文件上限四项判定（`#finished-verdict` 的 `data-identity-match/data-native-match/
+  data-orientation-match/data-within-budget/data-pass`）。倒装文件读回后画面实测为整体 180° 旋转。
+- **计量留痕**：`#download-meta` 记录每次下载的文件名、成品字节与点击到下载等待（ms），
+  并写入页面操作轨迹；验收脚本另以浏览器下载事件独立计时并解析真实落盘文件。
+- 默认编码 1 的成品恒为 **4613 字节（5 头 + 4608 像素）≤ 6144（6 KiB）**；编码 0 天然 18437 字节，
+  读回时画面与身份仍可正确解析，但会被文件上限门禁判为不合格。
+
 ## 目录结构
 
 ```
@@ -26,17 +47,20 @@
 ├── public/panels/             # 随题合成数据 A.raw / B.raw（各 3 切片）+ history-*.raw
 ├── scripts/
 │   ├── acceptance.mjs         # 800×640 Chromium 六步验收（Playwright）
+│   ├── finished-acceptance.mjs # 三份成品下载 + 独立模拟屏读回验收（Playwright）
 │   ├── acceptance-report.json # 最近一次验收的机器可读报告（运行产物）
-│   └── shots/                 # 六步 + 重开截图（运行产物）
+│   ├── finished-acceptance-report.json # 成品下载/读回报告（运行产物）
+│   └── shots/                 # 六步 + 重开 + 成品三份截图（运行产物）
 └── src/
     ├── main.tsx               # 入口，安装 window.__proofReadback 预算钩子
-    ├── App.tsx                # 页面状态、核对/签认流程、控件契约（保留基线 id）
+    ├── App.tsx                # 页面状态、核对/签认流程、成品下载与模拟屏读回、控件契约（保留基线 id）
     ├── styles.css
     ├── components/SidePanels.tsx
     └── proof/
         ├── imaging.ts         # 192×96 常量、调色板、色槽画画布 / RGBA 解码
         ├── panels.ts          # 版次/展位/设备目录、raw 切片加载与缓存
         ├── orientation.ts     # 180° 旋转与「实际装向 -> 目标坐标」对齐
+        ├── finishedFile.ts    # .ep 成品打包/读回：五字节头、三种编码、倒装 180°、6 KiB 上限
         ├── diff.ts            # 差异图色槽与准确计数（红墨规则）
         ├── check.ts           # 门禁判定与结论文案
         ├── readbackMeter.ts   # 实际画布 getImageData 读回记账 + 130000 预算
@@ -97,10 +121,14 @@ docker run --rm -p 8080:80 e-paper-proof-desk:1.1.0
 签认记录保存在当前浏览器的 `localStorage["verified-panels"]`，可用页面上的
 「清空记录」按钮或浏览器站点数据清理复位。
 
-## 本题验证方式（800×640 Chromium 六步脚本）
+## 本题验证方式（800×640 Chromium）
 
-验收脚本 `scripts/acceptance.mjs` 使用 Playwright 启动 Chromium，视口固定
-**800×640、deviceScaleFactor=1**，严格按题面操作六次核对，并在每一步：
+验收脚本使用 Playwright 启动 Chromium，视口固定 **800×640、deviceScaleFactor=1**，
+每个脚本均为冷开新会话。共两套：
+
+### A. 六步现场回读核对 `scripts/acceptance.mjs`
+
+严格按题面操作六次核对，并在每一步：
 
 1. 设置版次/展位/设备/装向，等待 `main[data-ready]`；
 2. 点击 `#inspect`，等待 `#status` 的 `data-key` 与 `data-affected`；
@@ -158,8 +186,59 @@ BASE_URL=http://127.0.0.1:4173 npm run acceptance
 `scripts/acceptance-report.json` 的 `readbackEvents` 与各步 `readback` 字段，
 页面 `#activity-log` / `#readback-log` 也有同名轨迹。
 
+### B. 三份成品下载与独立模拟屏读回 `scripts/finished-acceptance.mjs`
+
+冷开新会话（全新 BrowserContext，无 localStorage），800×640 视口，严格按题面顺序：
+
+1. **F1**：选中 A 版·东厅（位置 0）·正装，真实点击 `#download-finished`，用 Playwright
+   下载事件捕获 `panel-A-0-upright.ep` 并落盘；
+2. 切到 **B 版·弧廊（位置 1）**，勾选倒装后下载 `panel-B-1-inverted.ep`（F2）；
+3. 同一 B 版弧廊取消倒装，再下载 `panel-B-1-upright.ep`（F3）；
+4. 每份文件再经页面的独立模拟屏输入 `#finished-file` 读回。
+
+Node 侧按题面 `.ep` 格式说明**独立解析真实落盘文件**，逐份判定：
+① 身份（五字节头 `45 50`+编码+版次+展牌，且下载文件名与页面 `#download-meta` 一致）；
+② 原生画面（解码色槽与 `public/panels/*.raw` 权威切片 192×96 逐像素一致）；
+③ 方向（正装为原生方向；倒装读回后实测整体旋转 180°）；
+④ 文件上限（≤ 6144 字节）。
+另对 `#finished-view` 真实画布做 RGBA 逐字节比对，并记录点击到下载事件的等待毫秒
+（页面 `#download-meta` 另有应用自记等待）与成品字节。附加用例合成编码 0/1/2 的成品
+（含倒装）经同一输入读回，验证三种编码均可解码且门禁正确。
+
+```bash
+# 单独运行（不带 BASE_URL 时自起 vite preview）
+npm run acceptance:finished
+
+# 一键全量：构建 -> 六步核对验收 -> 三份成品下载/读回验收
+npm run verify
+
+# 对已运行的服务跑：
+BASE_URL=http://127.0.0.1:4173 npm run acceptance:finished
+```
+
+运行产物：`scripts/finished-acceptance-report.json`、`scripts/shots/F1..F3.png`、
+真实落盘文件目录 `scripts/finished-downloads/`（已在 `.gitignore`）。
+
+### 成品验收实际执行结果（本容器内已真实运行）
+
+`node scripts/finished-acceptance.mjs`（自起 preview，800×640 新会话）结果：
+**断言 39 项，失败 0 项，`ALL FINISHED-PANEL DOWNLOAD + READBACK CHECKS PASSED`**。
+
+| 份 | 选中版次/位置/装向 | 落盘文件（下载事件文件名） | 头部（编码/版次/展牌） | 成品字节 | 点击→下载等待 | 页面自记等待 | 身份 | 原生画面 | 方向 | ≤6 KiB | 画布 RGBA |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| F1 | A·东厅(0)·正装 | `panel-A-0-upright.ep` | 1 / A(0) / 0 | **4613** | 39.696 ms | 2.1 ms | ✓ | ✓ 逐像素一致 | ✓ 原生正向 | ✓ | ✓ 逐字节 |
+| F2 | B·弧廊(1)·倒装 | `panel-B-1-inverted.ep` | 1 / B(1) / 1 | **4613** | 47.082 ms | 1.3 ms | ✓ | ✓ 逐像素一致 | ✓ 实测旋转 180° | ✓ | ✓ 逐字节 |
+| F3 | B·弧廊(1)·正装 | `panel-B-1-upright.ep` | 1 / B(1) / 1 | **4613** | 32.507 ms | 0.8 ms | ✓ | ✓ 逐像素一致 | ✓ 原生正向 | ✓ | ✓ 逐字节 |
+
+三份均为 5 字节头 + 编码 1 的 4608 像素字节 = **4613 字节 < 6144（6 KiB）**。
+等待毫秒随机器调度波动，以当次报告 JSON 为准；上表为本轮真实运行值。
+附加编码兼容：编码 1（4613 B）、编码 2（1463 B，含倒装）读回全部合格；
+编码 0 成品 18437 B 可被正确解码（画面/方向/身份判定均通过），但被 6 KiB 上限门禁判为不合格——
+证明上限判定真实生效。同轮 `node scripts/acceptance.mjs` 六步核对仍为 **120 项断言全部通过**，
+原有核对、签认与读回预算行为无回归。
+
 > 说明：本沙箱未安装 docker/podman 守护进程，因此 Docker 镜像未在本次会话实际构建；
-> 容器配置按题目运行时约定编写，静态产物已由 `npm run build` 与 preview + Chromium 验收实证。
+> 容器配置按题目运行时约定编写，静态产物已由 `npm run build` 与 preview + Chromium 两套验收实证。
 
 ## 数据与判定口径
 
@@ -170,3 +249,7 @@ BASE_URL=http://127.0.0.1:4173 npm run acceptance
   `north-old→A[2]`、`north-new→B[2]`；倒装 = 收到回读行列均反向（扁平数组逆序 = 180°）。
 - 签认门禁是硬 AND：`设备来源位置 === 所选展位` 且 `对齐后差异总数 === 0`；
   「签认」按钮在门禁不通过时为 `disabled`，无法通过点击或脚本绕过（处理函数内再次校验）。
+- 成品 `.ep` 五字节头为 `45 50`+编码+版次（0=A/1=B）+展牌（0/1/2）；编码 0 逐像素、
+  1 四位打包低位先、2 连续段。文件像素是模拟屏最终显示方向的逐行数据：正装=原生坐标，
+  倒装=写入前整体旋转 180°。下载默认编码 1，固定 4613 字节；读回身份以头部为准，
+  文件名可解析时交叉校验，单份硬上限 6144 字节。

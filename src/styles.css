@@ -460,6 +460,61 @@ progress::-moz-progress-bar {
   background: #fceeee;
 }
 
+/* —— 成品下载与独立模拟屏读回 —— */
+.finished-card {
+  margin-top: 14px;
+}
+
+.finished-card .actions {
+  margin-top: 8px;
+}
+
+.finished-file input[type='file'] {
+  font-size: 12.5px;
+  max-width: 260px;
+}
+
+#download-meta {
+  margin-top: 10px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: #f3f7f2;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.finished-figure {
+  margin-top: 10px;
+}
+
+#finished-verdict {
+  margin-top: 10px;
+  width: auto;
+  flex: none;
+}
+
+#finished-checks {
+  max-height: none;
+}
+
+#finished-checks .sign-item[data-ok='true'] {
+  border-color: #9cc7ab;
+  background: #eef7f0;
+}
+
+#finished-checks .sign-item[data-ok='false'] {
+  border-color: #dfa7ab;
+  background: #fceeee;
+}
+
+.activity-download li {
+  background: #eef4f7;
+}
+
+.activity-readback li {
+  background: #f4f0f7;
+}
+
 .footnote {
   margin-top: 14px;
   color: var(--muted);

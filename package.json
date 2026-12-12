@@ -9,7 +9,8 @@
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview --host 127.0.0.1",
     "acceptance": "node scripts/acceptance.mjs",
-    "verify": "npm run build && node scripts/acceptance.mjs"
+    "acceptance:finished": "node scripts/finished-acceptance.mjs",
+    "verify": "npm run build && node scripts/acceptance.mjs && node scripts/finished-acceptance.mjs"
   },
   "dependencies": {
     "@vitejs/plugin-react": "4.4.1",

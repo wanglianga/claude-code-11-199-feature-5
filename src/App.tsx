@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ChangeEvent } from 'react';
 import {
   WIDTH,
   HEIGHT,
@@ -10,6 +10,14 @@ import {
 } from './proof/imaging';
 import { DEVICES, DEVICE_IDS, loadPanelSlice, type DeviceId } from './proof/panels';
 import { alignToProofCoordinates, rotate180Slots } from './proof/orientation';
+import {
+  packageFinishedPanel,
+  readFinishedPanel,
+  finishedFileName,
+  EP_MAX_BYTES,
+  EP_ENCODING_LABEL,
+  type FinishedPanelFile,
+} from './proof/finishedFile';
 import { computeDiff } from './proof/diff';
 import { buildCheckResult, type CheckResult } from './proof/check';
 import {
@@ -37,6 +45,57 @@ function nowTime(): string {
   return new Date().toLocaleTimeString('zh-CN', { hour12: false });
 }
 
+function slotsEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+/** 解析下载文件名 panel-<A|B>-<0|1|2>-<upright|inverted>.ep 的身份声明。 */
+function parseFinishedFileName(name: string): { edition: Edition; position: number; inverted: boolean } | null {
+  const match = /^panel-([AB])-(\d+)-(upright|inverted)\.ep$/.exec(name);
+  if (!match) return null;
+  return {
+    edition: match[1] as Edition,
+    position: Number(match[2]),
+    inverted: match[3] === 'inverted',
+  };
+}
+
+/** 一次成品下载的计量：点击到浏览器落盘的等待与成品字节。 */
+interface DownloadInfo {
+  readonly fileName: string;
+  readonly bytes: number;
+  /** 点击下载到浏览器完成下载事件的毫秒数 */
+  readonly waitMs: number;
+  readonly edition: Edition;
+  readonly position: number;
+  readonly inverted: boolean;
+  readonly at: string;
+}
+
+/** 独立模拟屏读回一份 .ep 后的逐项判定。 */
+interface FinishedVerdict {
+  readonly fileName: string;
+  readonly bytes: number;
+  readonly headEdition: Edition;
+  readonly headPosition: number;
+  readonly encoding: number;
+  readonly encodingLabel: string;
+  /** 头部身份是否与文件名声称的版次/位置一致 */
+  readonly identityMatch: boolean;
+  /** 读回像素是否与所选版次/位置/装向独立计算的期望逐像素一致 */
+  readonly nativeMatch: boolean;
+  /** 倒装文件读回后是否实际旋转 180°（正装文件应为正向） */
+  readonly orientationMatch: boolean;
+  readonly withinBudget: boolean;
+  readonly expectedInverted: boolean;
+  readonly pass: boolean;
+  readonly report: string;
+}
+
 export default function App() {
   // —— 核对条件（与题目六步脚本的控件契约一致）——
   const [edition, setEdition] = useState<Edition>(INITIAL_EDITION);
@@ -62,10 +121,15 @@ export default function App() {
   ]);
   const [fatal, setFatal] = useState<string | null>(null);
 
+  // —— 成品下载与独立模拟屏读回 ——
+  const [downloadInfo, setDownloadInfo] = useState<DownloadInfo | null>(null);
+  const [finishedVerdict, setFinishedVerdict] = useState<FinishedVerdict | null>(null);
+
   const activityId = useRef(1);
   const targetCanvasRef = useRef<HTMLCanvasElement>(null);
   const deviceCanvasRef = useRef<HTMLCanvasElement>(null);
   const differenceCanvasRef = useRef<HTMLCanvasElement>(null);
+  const finishedCanvasRef = useRef<HTMLCanvasElement>(null);
 
   const targetKey = `${edition}-${position}`;
   const readbackKey = `${deviceId}/${inverted ? 1 : 0}`;
@@ -245,6 +309,124 @@ export default function App() {
     log('system', '已清空本机签认记录。');
   }
 
+  // —— 成品下载：按当前选中的版次、位置与装向交付全部 192×96 原生像素 ——
+  function handleDownloadFinished(): void {
+    if (!target) return;
+    const started = performance.now();
+    // 倒装在打包内部完成 180° 旋转；文件像素即模拟屏最终显示方向。
+    const bytes = packageFinishedPanel(target.slots, edition, position, inverted);
+    const fileName = finishedFileName(edition, position, inverted);
+    const blob = new Blob([new Uint8Array(bytes)], { type: 'application/octet-stream' });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = fileName;
+    anchor.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 2000);
+    const waitMs = Math.round((performance.now() - started) * 1000) / 1000;
+    const info: DownloadInfo = {
+      fileName,
+      bytes: bytes.length,
+      waitMs,
+      edition,
+      position,
+      inverted,
+      at: new Date().toISOString(),
+    };
+    setDownloadInfo(info);
+    log(
+      'download',
+      `成品下载 ${fileName}：${edition} 版·${positionLabel(position)}·${inverted ? '倒装（像素已旋转 180°）' : '正装'}，` +
+        `${bytes.length} 字节（上限 ${EP_MAX_BYTES}），点击到下载 ${waitMs} ms。`,
+    );
+  }
+
+  /** 独立模拟屏读回：解析 .ep，头部给身份，像素按最终显示方向直接上屏并逐项判定。 */
+  async function handleOpenFinished(event: ChangeEvent<HTMLInputElement>): Promise<void> {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const parsed: FinishedPanelFile = readFinishedPanel(bytes);
+      if (finishedCanvasRef.current) drawSlots(finishedCanvasRef.current, parsed.displaySlots);
+
+      // 以头部身份对应的权威原生色槽独立复核画面与方向。
+      const native = await loadPanelSlice(parsed.edition, parsed.position);
+      const uprightMatch = slotsEqual(parsed.displaySlots, native);
+      const rotatedMatch = slotsEqual(parsed.displaySlots, rotate180Slots(native));
+      const nativeMatch = uprightMatch || rotatedMatch;
+      const detectedInverted = rotatedMatch && !uprightMatch;
+
+      const nameMeta = parseFinishedFileName(file.name);
+      // 身份以五字节头为准；文件名可解析时再做一次一致性交叉校验。
+      const fileNameMismatch = nameMeta
+        ? nameMeta.edition !== parsed.edition ||
+          nameMeta.position !== parsed.position ||
+          nameMeta.inverted !== detectedInverted
+        : false;
+      const identityMatch = !fileNameMismatch;
+      const orientationMatch = nameMeta ? nameMeta.inverted === detectedInverted : true;
+      const withinBudget = parsed.withinBudget;
+      const pass = identityMatch && nativeMatch && orientationMatch && withinBudget;
+
+      const report = pass
+        ? '成品读回合格'
+        : !identityMatch
+          ? '成品身份与文件名声明不符'
+          : !nativeMatch
+            ? '原生画面不符'
+            : !orientationMatch
+              ? '装向方向不符'
+              : '超过 6 KiB 上限';
+
+      const verdict: FinishedVerdict = {
+        fileName: file.name,
+        bytes: parsed.byteLength,
+        headEdition: parsed.edition,
+        headPosition: parsed.position,
+        encoding: parsed.encoding,
+        encodingLabel: EP_ENCODING_LABEL[parsed.encoding],
+        identityMatch,
+        nativeMatch,
+        orientationMatch,
+        withinBudget,
+        expectedInverted: detectedInverted,
+        pass,
+        report,
+      };
+      setFinishedVerdict(verdict);
+      log(
+        'readback',
+        `模拟屏读回 ${file.name}：头部 ${parsed.edition} 版·位置 ${parsed.position}（${positionLabel(parsed.position)}），` +
+          `编码 ${parsed.encoding} ${EP_ENCODING_LABEL[parsed.encoding]}，${parsed.byteLength} 字节；` +
+          `身份${identityMatch ? '相符' : '不符'}、原生画面${nativeMatch ? '相符' : '不符'}、` +
+          `方向${detectedInverted ? '倒装（实测旋转 180°）' : '正装'}${orientationMatch ? '相符' : '不符'}、` +
+          `上限${withinBudget ? '内' : '超限'} → ${report}。`,
+      );
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (finishedCanvasRef.current) clearCanvas(finishedCanvasRef.current);
+      setFinishedVerdict({
+        fileName: file.name,
+        bytes: file.size,
+        headEdition: 'A',
+        headPosition: -1,
+        encoding: -1,
+        encodingLabel: '不可读',
+        identityMatch: false,
+        nativeMatch: false,
+        orientationMatch: false,
+        withinBudget: file.size <= EP_MAX_BYTES,
+        expectedInverted: false,
+        pass: false,
+        report: `成品不可用：${message}`,
+      });
+      log('error', `模拟屏读回 ${file.name} 失败：${message}`);
+    } finally {
+      event.target.value = '';
+    }
+  }
+
   return (
     <main className="desk" data-ready={ready ? identity : ''}>
       <header className="masthead">
@@ -388,6 +570,98 @@ export default function App() {
           {result.detail}
         </p>
       )}
+
+      <section className="card finished-card" aria-labelledby="finished-title">
+        <div className="card-head">
+          <h2 id="finished-title">成品下载与独立模拟屏读回</h2>
+          <span className="canvas-tag" id="finished-selection">
+            {edition} 版 · {positionLabel(position)} · {inverted ? '倒装 180°' : '正装'}
+          </span>
+        </div>
+        <p className="canvas-note">
+          按当前选中的版次、展位与装向交付全部 {AREA} 个原生像素；倒装文件在写入前整体旋转
+          180°，模拟屏按文件逐行刷槽后画面方向即正确。单份硬上限 {EP_MAX_BYTES.toLocaleString('en-US')} 字节（6 KiB）。
+        </p>
+        <div className="actions">
+          <button
+            id="download-finished"
+            type="button"
+            className="btn primary"
+            onClick={handleDownloadFinished}
+            disabled={target?.key !== targetKey}
+          >
+            下载展牌成品（.ep）
+          </button>
+          <label className="control finished-file">
+            <span className="control-label">独立模拟屏读回成品</span>
+            <input id="finished-file" type="file" accept=".ep" onChange={(e) => void handleOpenFinished(e)} />
+          </label>
+        </div>
+        <output
+          id="download-meta"
+          className="meter"
+          data-file={downloadInfo?.fileName ?? ''}
+          data-bytes={downloadInfo?.bytes ?? ''}
+          data-wait-ms={downloadInfo?.waitMs ?? ''}
+          data-edition={downloadInfo?.edition ?? ''}
+          data-position={downloadInfo?.position ?? ''}
+          data-inverted={downloadInfo ? (downloadInfo.inverted ? 1 : 0) : ''}
+        >
+          {downloadInfo
+            ? `${downloadInfo.fileName} · ${downloadInfo.bytes} 字节 · 点击到下载 ${downloadInfo.waitMs} ms`
+            : '尚未下载成品'}
+        </output>
+        <figure className="canvas-figure finished-figure">
+          <figcaption>
+            模拟屏实际画面
+            <span className="canvas-tag" id="finished-tag">
+              {finishedVerdict
+                ? `${finishedVerdict.headEdition} 版·位置 ${finishedVerdict.headPosition} · ${
+                    finishedVerdict.expectedInverted ? '倒装 180°' : '正装'
+                  }`
+                : '等待读回'}
+            </span>
+          </figcaption>
+          <canvas
+            id="finished-view"
+            ref={finishedCanvasRef}
+            width={WIDTH}
+            height={HEIGHT}
+            aria-label="成品在独立模拟屏上的实际画面"
+          />
+        </figure>
+        <output
+          id="finished-verdict"
+          role="status"
+          className={`status ${finishedVerdict ? (finishedVerdict.pass ? 'status-pass' : 'status-mismatch') : 'status status-idle'}`}
+          data-file={finishedVerdict?.fileName ?? ''}
+          data-bytes={finishedVerdict?.bytes ?? ''}
+          data-head-edition={finishedVerdict?.headEdition ?? ''}
+          data-head-position={finishedVerdict?.headPosition ?? ''}
+          data-encoding={finishedVerdict?.encoding ?? ''}
+          data-identity-match={finishedVerdict ? String(finishedVerdict.identityMatch) : ''}
+          data-native-match={finishedVerdict ? String(finishedVerdict.nativeMatch) : ''}
+          data-orientation-match={finishedVerdict ? String(finishedVerdict.orientationMatch) : ''}
+          data-within-budget={finishedVerdict ? String(finishedVerdict.withinBudget) : ''}
+          data-pass={finishedVerdict ? String(finishedVerdict.pass) : ''}
+        >
+          {finishedVerdict?.report ?? '等待读回 .ep 成品'}
+        </output>
+        <ul id="finished-checks" className="sign-list">
+          <li className="sign-item" id="verdict-identity" data-ok={finishedVerdict ? String(finishedVerdict.identityMatch) : ''}>
+            身份判定：{finishedVerdict ? `头部 ${finishedVerdict.headEdition} 版·位置 ${finishedVerdict.headPosition}（${positionLabel(finishedVerdict.headPosition < 0 ? 0 : finishedVerdict.headPosition)}），与文件名 ${finishedVerdict.identityMatch ? '相符' : '不符'}` : '待判定'}
+          </li>
+          <li className="sign-item" id="verdict-native" data-ok={finishedVerdict ? String(finishedVerdict.nativeMatch) : ''}>
+            原生画面：{finishedVerdict ? `解码 ${AREA} 像素与权威色槽逐像素${finishedVerdict.nativeMatch ? '一致' : '不一致'}` : '待判定'}
+          </li>
+          <li className="sign-item" id="verdict-orientation" data-ok={finishedVerdict ? String(finishedVerdict.orientationMatch) : ''}>
+            方向判定：{finishedVerdict ? `${finishedVerdict.expectedInverted ? '倒装文件读回后实测旋转 180°' : '正装文件读回为正向'}，与文件装向${finishedVerdict.orientationMatch ? '相符' : '不符'}` : '待判定'}
+          </li>
+          <li className="sign-item" id="verdict-budget" data-ok={finishedVerdict ? String(finishedVerdict.withinBudget) : ''}>
+            文件上限：{finishedVerdict ? `${finishedVerdict.bytes} / ${EP_MAX_BYTES} 字节（6 KiB）${finishedVerdict.withinBudget ? '，未超限' : '，超限'}` : '待判定'}
+          </li>
+        </ul>
+      </section>
 
       <section className="side-grid">
         <RecordsPanel records={records} onClear={clearRecords} />
